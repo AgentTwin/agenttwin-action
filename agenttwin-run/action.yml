@@ -1,0 +1,55 @@
+name: AgentTwin (container)
+description: Scan and test a repository with AgentTwin inside its container image, with no Node.js or npm token on the runner.
+inputs:
+  image:
+    description: AgentTwin container image (pin a tag or digest for reproducible checks).
+    default: ghcr.io/agenttwin/agenttwin:latest
+  working-directory:
+    description: Folder of the app to test, relative to the workspace.
+    default: .
+  args:
+    description: Extra arguments passed to AgentTwin inside the container.
+    default: --yes --json
+  fail-on:
+    description: findings (default), incomplete (also fail when not fully tested) or never.
+    default: findings
+outputs:
+  state:
+    description: tested, findings, partly-tested or couldnt-run.
+    value: ${{ steps.report.outputs.state }}
+runs:
+  using: composite
+  steps:
+    - name: Run AgentTwin in its container
+      id: run
+      shell: bash
+      env:
+        AT_IMAGE: ${{ inputs.image }}
+        AT_WORKDIR: ${{ inputs.working-directory }}
+        AT_ARGS: ${{ inputs.args }}
+      run: |
+        set +e
+        docker run --rm \
+          --user "$(id -u):$(id -g)" \
+          -v "$GITHUB_WORKSPACE/$AT_WORKDIR:/repo" \
+          -w /repo \
+          -e CI=1 -e AGENTTWIN_OFFLINE=1 -e AGENTTWIN_TELEMETRY=0 \
+          "$AT_IMAGE" $AT_ARGS > "$RUNNER_TEMP/agenttwin-result.json" 2> "$RUNNER_TEMP/agenttwin-log.txt"
+        echo "code=$?" >> "$GITHUB_OUTPUT"
+        tail -n 40 "$RUNNER_TEMP/agenttwin-log.txt"
+    - name: Report
+      id: report
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        AT_FAIL_ON: ${{ inputs.fail-on }}
+        AT_CODE: ${{ steps.run.outputs.code }}
+      run: node "$GITHUB_ACTION_PATH/report.mjs" "$RUNNER_TEMP/agenttwin-result.json" "$AT_CODE" "$AT_FAIL_ON"
+    - name: Result
+      if: steps.report.outputs.fail == 'true'
+      shell: bash
+      env:
+        AT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        echo "AgentTwin check failed (fail-on: $AT_FAIL_ON). See the summary above."
+        exit 1

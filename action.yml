@@ -1,0 +1,152 @@
+name: AgentTwin check
+description: Run AgentTwin on a pull request against local twins of its services; report findings or run the contract verify gate with a proof receipt.
+inputs:
+  version:
+    description: agenttwin version to run (pin one for reproducible checks).
+    default: '0.3.50'
+  working-directory:
+    description: Folder of the app to test.
+    default: .
+  mode:
+    description: run (default scan-and-test) or gate (affected contract episodes + permanent regression checks + verify).
+    default: run
+  base:
+    description: Base ref for the gate (defaults to the pull request base ref or the default branch).
+    default: ''
+  head:
+    description: Head ref for the gate (defaults to the checked-out commit).
+    default: ''
+  agent-label:
+    description: Only run for PRs carrying this label (with agent-authors, either match applies). Leave empty for all PRs.
+    default: ''
+  agent-authors:
+    description: Comma-separated GitHub logins the check applies to (with agent-label, either match applies). Leave empty for all PRs.
+    default: ''
+  fail-on:
+    description: findings (default), incomplete (also fail when not fully tested) or never. Used in run mode.
+    default: findings
+  comment:
+    description: Post or update one summary comment on the pull request (needs pull-requests write permission).
+    default: 'true'
+  token:
+    description: Token used only to post the comment and publish the gate check run.
+    default: ${{ github.token }}
+outputs:
+  state:
+    description: In run mode tested, findings, partly-tested or couldnt-run; in gate mode passed, failed, could-not-verify, blocked or skipped.
+    value: ${{ steps.gate_report.outputs.state || steps.report.outputs.state || steps.scope.outputs.state || 'skipped' }}
+  verdict:
+    description: Gate verdict (fixed, clean, still-failing, could-not-verify or blocked).
+    value: ${{ steps.gate_report.outputs.verdict || '' }}
+  conclusion:
+    description: Gate check conclusion (success, failure, neutral or action_required).
+    value: ${{ steps.gate_report.outputs.conclusion || '' }}
+  cause:
+    description: Named cause when the gate result is could-not-verify or blocked.
+    value: ${{ steps.gate_report.outputs.cause || '' }}
+  receipt:
+    description: Repository-relative path of the proof receipt written by the gate.
+    value: ${{ steps.gate_report.outputs.receipt || '' }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: '22'
+    - name: Check pull-request scope
+      id: scope
+      shell: bash
+      env:
+        AT_AGENT_LABEL: ${{ inputs.agent-label }}
+        AT_AGENT_AUTHORS: ${{ inputs.agent-authors }}
+      run: node "$GITHUB_ACTION_PATH/scope.mjs"
+    - name: Run AgentTwin
+      id: run
+      if: inputs.mode != 'gate' && steps.scope.outputs.apply == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        AT_VERSION: ${{ inputs.version }}
+        AGENTTWIN_OFFLINE: '1'
+        CI: '1'
+      run: |
+        set +e
+        npx --yes "agenttwin@${AT_VERSION}" --yes --json > "$RUNNER_TEMP/agenttwin-result.json" 2> "$RUNNER_TEMP/agenttwin-log.txt"
+        echo "code=$?" >> "$GITHUB_OUTPUT"
+        tail -n 40 "$RUNNER_TEMP/agenttwin-log.txt"
+    - name: Report
+      id: report
+      if: inputs.mode != 'gate' && steps.scope.outputs.apply == 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        AT_FAIL_ON: ${{ inputs.fail-on }}
+        AT_CODE: ${{ steps.run.outputs.code }}
+      run: node "$GITHUB_ACTION_PATH/report.mjs" "$RUNNER_TEMP/agenttwin-result.json" "$AT_CODE" "$AT_FAIL_ON"
+    - name: Run AgentTwin verify gate
+      id: gate_run
+      if: inputs.mode == 'gate' && steps.scope.outputs.apply == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        AT_VERSION: ${{ inputs.version }}
+        AT_BASE: ${{ inputs.base }}
+        AT_HEAD: ${{ inputs.head }}
+        AGENTTWIN_OFFLINE: '1'
+        CI: '1'
+      run: |
+        set +e
+        args=(gate --json)
+        if [ -n "$AT_BASE" ]; then args+=(--base "$AT_BASE"); fi
+        if [ -n "$AT_HEAD" ]; then args+=(--head "$AT_HEAD"); fi
+        npx --yes "agenttwin@${AT_VERSION}" "${args[@]}" > "$RUNNER_TEMP/agenttwin-gate-result.json" 2> "$RUNNER_TEMP/agenttwin-gate-log.txt"
+        code=$?
+        echo "code=$code" >> "$GITHUB_OUTPUT"
+        tail -n 60 "$RUNNER_TEMP/agenttwin-gate-log.txt"
+        exit 0
+    - name: Report verify gate
+      id: gate_report
+      if: inputs.mode == 'gate' && steps.scope.outputs.apply == 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        AT_CODE: ${{ steps.gate_run.outputs.code }}
+        AT_TOKEN: ${{ inputs.token }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        AT_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      run: node "$GITHUB_ACTION_PATH/gate-report.mjs" "$RUNNER_TEMP/agenttwin-gate-result.json" "${AT_CODE:-1}"
+    - name: Comment on the pull request
+      if: inputs.comment == 'true' && steps.scope.outputs.apply == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        AT_PR: ${{ github.event.pull_request.number }}
+        AT_REPO: ${{ github.repository }}
+      run: |
+        existing=$(gh api "repos/$AT_REPO/issues/$AT_PR/comments" --paginate --jq '.[] | select(.body | startswith("<!-- agenttwin-check -->")) | .id' | head -n1)
+        if [ -n "$existing" ]; then gh api -X PATCH "repos/$AT_REPO/issues/comments/$existing" -F body=@agenttwin-comment.md > /dev/null
+        else gh api "repos/$AT_REPO/issues/$AT_PR/comments" -F body=@agenttwin-comment.md > /dev/null; fi
+    - name: Upload proof receipt
+      if: always() && inputs.mode == 'gate' && steps.scope.outputs.apply == 'true' && steps.gate_report.outputs.receipt != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: agenttwin-proof-receipt
+        path: ${{ inputs.working-directory }}/${{ steps.gate_report.outputs.receipt }}
+        if-no-files-found: error
+        retention-days: 30
+    - name: Result
+      if: steps.report.outputs.fail == 'true' || steps.gate_report.outputs.fail == 'true'
+      shell: bash
+      env:
+        AT_FAIL_ON: ${{ inputs.fail-on }}
+        AT_VERDICT: ${{ steps.gate_report.outputs.verdict }}
+        AT_CONCLUSION: ${{ steps.gate_report.outputs.conclusion }}
+        AT_CAUSE: ${{ steps.gate_report.outputs.cause }}
+      run: |
+        if [ -n "$AT_VERDICT" ]; then
+          echo "AgentTwin verify gate: ${AT_VERDICT} (${AT_CONCLUSION:-action_required})${AT_CAUSE:+ — $AT_CAUSE}. See the summary above."
+        else
+          echo "AgentTwin check failed (fail-on: $AT_FAIL_ON). See the summary above."
+        fi
+        exit 1

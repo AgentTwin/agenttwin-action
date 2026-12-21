@@ -1,0 +1,26 @@
+# Copy to .github/workflows/agenttwin.yml in your repository.
+# Requires npm agenttwin 0.3.50 or newer, and a verified .agenttwin/contract.json committed in the repository.
+name: AgentTwin
+on: pull_request
+permissions:
+  contents: read
+  checks: write          # publish the verify gate check run
+  pull-requests: write   # only for the comment
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the gate compares base...head and loads baseline regressions
+      - uses: AgentTwin/agenttwin-action@v1
+        with:
+          version: 0.3.50        # pin the CLI version (npm agenttwin 0.3.50+)
+          mode: gate
+          # Optional: apply only to agent-authored PRs. Default is all PRs.
+          # agent-label: agent-authored
+          # agent-authors: dependabot[bot],my-coding-agent
+        env:
+          # Optional: sign the proof receipt with Ed25519 (PKCS#8 PEM).
+          AGENTTWIN_AUDIT_SIGNING_KEY: ${{ secrets.AGENTTWIN_AUDIT_SIGNING_KEY }}
