@@ -60,6 +60,21 @@ runs:
         AT_AGENT_LABEL: ${{ inputs.agent-label }}
         AT_AGENT_AUTHORS: ${{ inputs.agent-authors }}
       run: node "$GITHUB_ACTION_PATH/scope.mjs"
+    - name: Check the requested AgentTwin version is published
+      id: preflight
+      if: steps.scope.outputs.apply == 'true'
+      shell: bash
+      env:
+        AT_VERSION: ${{ inputs.version }}
+        AT_MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        resolved="$(npm view "agenttwin@${AT_VERSION}" version 2>/dev/null | tail -n1 || true)"
+        if [ -z "$resolved" ]; then
+          echo "::error title=AgentTwin version unavailable::agenttwin@${AT_VERSION} is not published on npm yet (mode: ${AT_MODE}). Legacy run mode works with version: 0.3.49; gate mode requires 0.3.50+ once published. See https://www.npmjs.com/package/agenttwin."
+          exit 1
+        fi
+        echo "AgentTwin version: agenttwin@${resolved} (requested ${AT_VERSION}, mode ${AT_MODE})"
     - name: Run AgentTwin
       id: run
       if: inputs.mode != 'gate' && steps.scope.outputs.apply == 'true'

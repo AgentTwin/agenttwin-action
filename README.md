@@ -4,9 +4,20 @@ Public home of the AgentTwin composite GitHub Actions. The source of truth lives
 [`AgentTwin/AgentTwin`](https://github.com/AgentTwin/AgentTwin) under `.github/actions/`; this repository publishes the
 self-contained action files so customer workflows can pin them with a stable ref such as `@v1`.
 
-> **Requires npm `agenttwin` 0.3.50 or newer** (the gate mode and proof receipts ship in 0.3.50). Pin `version` in your
-> workflow for reproducible checks, or pass a newer published version. Check the published versions with
-> `npm view agenttwin version`.
+> **Prerelease status (2026-12-21):** `mode: gate` requires npm `agenttwin` **0.3.50 or newer**, which is
+> **not yet published** — npm `latest` is `0.3.49`. Until `agenttwin@0.3.50` is published and approved on npm, the default
+> `version: 0.3.50` or `mode: gate` will stop with an explicit `agenttwin@0.3.50 is not published on npm yet` error
+> instead of running. The legacy `mode: run` check works today with `version: 0.3.49`:
+>
+> ```yaml
+> - uses: AgentTwin/agenttwin-action@v1
+>   with:
+>     version: 0.3.49   # latest published CLI; works with mode: run today
+>     mode: run
+> ```
+>
+> Once `npm view agenttwin version` reports `0.3.50`, the default and the gate examples below work as written.
+> Pin `version` in your workflow for reproducible checks, or pass a newer published version.
 
 ## AgentTwin check
 
@@ -124,7 +135,9 @@ The `agenttwin-run/` folder holds the container-based scan action (no Node.js in
 ## Pinning and versions
 
 - `@v1` tracks the latest v1-compatible copy of these actions.
-- Pin a CLI version with `with: version: 0.3.50` (the action defaults to CLI `0.3.50`). Release notes and CLI
+- Pin a CLI version with `with: version: 0.3.50` (the action defaults to CLI `0.3.50`, which requires the 0.3.50 npm
+  release to be published first; use `version: 0.3.49` with `mode: run` until then). Before running, the action checks
+  that the requested version exists on npm and fails with a named error if it does not. Release notes and CLI
   downloads: [npm `agenttwin`](https://www.npmjs.com/package/agenttwin).
 - No secrets are required to run the check. The optional `AGENTTWIN_AUDIT_SIGNING_KEY` is only for signing receipts and
   stays in your repository's secrets.
