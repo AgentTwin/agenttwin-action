@@ -1,0 +1,23 @@
+name: action tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Unit tests
+        run: node --test *.test.mjs
+      - name: Validate action YAML
+        run: |
+          node -e "for (const f of ['action.yml','agenttwin-run/action.yml','examples/agenttwin-gate.yml']) { if (!require('fs').readFileSync(f,'utf8').trim()) process.exit(1) }"
+          ruby -ryaml -e "['action.yml','agenttwin-run/action.yml','examples/agenttwin-gate.yml'].each { |f| YAML.load_file(f) }"
