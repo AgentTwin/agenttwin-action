@@ -4,10 +4,7 @@ Public home of the AgentTwin composite GitHub Actions. The source of truth lives
 [`AgentTwin/AgentTwin`](https://github.com/AgentTwin/AgentTwin) under `.github/actions/`; this repository publishes the
 self-contained action files so customer workflows can pin them with a stable ref such as `@v1`.
 
-> **Prerelease status (2026-12-21):** `mode: gate` requires npm `agenttwin` **0.3.50 or newer**, which is
-> **not yet published** — npm `latest` is `0.3.49`. Until `agenttwin@0.3.50` is published and approved on npm, the default
-> `version: 0.3.50` or `mode: gate` will stop with an explicit `agenttwin@0.3.50 is not published on npm yet` error
-> instead of running. The legacy `mode: run` check works today with `version: 0.3.49`:
+> **Prerelease status (2026-12-21):** `mode: gate` requires npm `agenttwin` **0.3.50 or newer**, which is **not yet published** — npm `latest` is `0.3.49`. Until `agenttwin@0.3.50` is published and approved on npm, the default `version: 0.3.50` or `mode: gate` will stop with an explicit `agenttwin@0.3.50 is not published on npm yet` error instead of running. The legacy `mode: run` check works today with `version: 0.3.49`:
 >
 > ```yaml
 > - uses: AgentTwin/agenttwin-action@v1
@@ -23,7 +20,7 @@ self-contained action files so customer workflows can pin them with a stable ref
 
 Runs AgentTwin on each pull request. It has two modes:
 
-- `mode: gate` (the merge gate): runs the affected contract episodes (all episodes are treated as affected unless the contract declares narrower dependencies), injects their declared faults, runs the permanent baseline-owned regression checks, and verifies the result on the pull request's code. Every outcome writes a portable `agenttwin/proof-receipt-v1` receipt and uploads it as the `agenttwin-proof-receipt` artifact.
+- `mode: gate` (the merge gate): runs the affected contract episodes (all episodes are treated as affected unless the contract declares narrower dependencies), injects their declared faults, runs the permanent baseline-owned regression checks, and verifies the result on the pull request's code. When the repository has no verified contract yet, it onboards the repository in CI from declared expectations only (or reports `blocked` when nothing independent is declared). Every outcome writes a portable `agenttwin/proof-receipt-v1` receipt and uploads it as the `agenttwin-proof-receipt` artifact, plus an `agenttwin-evidence` artifact with the evidence needed to replay and inspect the result.
 - `mode: run` (default, legacy): runs `npx agenttwin --yes --json`, picks the workflow with the most money at risk and reports what broke.
 
 ### Merge-gate workflow example
@@ -46,8 +43,11 @@ jobs:
           fetch-depth: 0   # the gate compares base...head and loads baseline regressions
       - uses: AgentTwin/agenttwin-action@v1
         with:
-          version: 0.3.50        # pin the CLI version (npm agenttwin 0.3.50+)
+          version: 0.3.50        # pin the CLI version (requires npm agenttwin 0.3.50+)
           mode: gate
+          # Optional: what to do with no verified contract. auto (default) tries to
+          # build and verify one in CI from declared expectations; off reports blocked.
+          # onboard: auto
           # Optional: apply only to agent-authored PRs. Default is all PRs.
           # A PR is in scope if it carries this label OR its author is in the list.
           # agent-label: agent-authored
@@ -57,9 +57,9 @@ jobs:
           AGENTTWIN_AUDIT_SIGNING_KEY: ${{ secrets.AGENTTWIN_AUDIT_SIGNING_KEY }}
 ```
 
-The gate needs a verified `.agenttwin/contract.json` (run `agenttwin contract` locally and commit the contract and its verification results). If the contract is missing, invalid, unverified, or an episode is blocked, the gate reports `blocked` with the named cause and never passes.
+The gate judges a pull request with a verified `.agenttwin/contract.json` (run `agenttwin contract` locally and commit the contract and its verification results). Without one it tries to onboard the repository in CI, using only declared expected outcomes: first ones the repository commits, then ones a coding agent signed in on the runner writes on the base commit. It never takes an expected count from a run. If nothing independent is declared, or a workflow does not meet it, the gate reports `blocked` with the named cause and never passes. [docs/GITHUB_GATE.md](https://github.com/AgentTwin/AgentTwin/blob/main/docs/GITHUB_GATE.md) has the full rules, the evidence format and the limits.
 
-A full copy of this workflow is in [`examples/agenttwin-gate.yml`](examples/agenttwin-gate.yml).
+Gate mode needs `agenttwin` 0.3.50 or later, which was not on npm as of 2026-12-21 (see the prerelease note above). An older version reports `blocked` with that cause. `version: source` runs the CLI from the action's own checkout and only works when this action is used inside the [`AgentTwin/AgentTwin`](https://github.com/AgentTwin/AgentTwin) repository, not from this standalone public repository.
 
 ### Gate results
 
@@ -68,7 +68,7 @@ A full copy of this workflow is in [`examples/agenttwin-gate.yml`](examples/agen
 | `fixed` or `clean` | The recorded failure no longer reproduces, or every affected episode, injected fault, and permanent regression check passed. | `passed` | `success` |
 | `still-failing` | A clean outcome failed, a fault finding reproduced on replay, or a permanent regression check failed. | `failed` | `failure` |
 | `could-not-verify` | An outcome could not be proven (for example a finding was not confirmed by replay, an episode finished incomplete, or a regression check was incomplete). | `could-not-verify` | `neutral` |
-| `blocked` | The contract is missing/unverified/invalid or an episode could not run. | `blocked` | `action_required` |
+| `blocked` | No independent outcome is declared, a declared outcome was not met, the contract is invalid, or an episode could not run. | `blocked` | `action_required` |
 
 Only `fixed` or `clean` succeeds. `still-failing` fails. `could-not-verify` and `blocked` are non-success results that carry the named cause in the output `cause` and the check summary; the action also fails its final step so the job is never green for them. When `comment: true`, the same short summary is posted as one sticky PR comment. The check summary lists the episodes run, faults injected, permanent regression checks, failed checks, and why anything could not be verified. The proof receipt path is exposed as the `receipt` output and uploaded as an artifact; anyone can re-check it offline:
 
@@ -83,18 +83,19 @@ npx agenttwin check-receipt .agenttwin/receipts/<id>.json --replay
 
 | Input | Default | What it does |
 | --- | --- | --- |
-| `version` | `0.3.50` | The agenttwin version to run. Needs npm 0.3.50+. |
+| `version` | `0.3.50` | The agenttwin version to run, or `source` in gate mode (in-repo checkout only). Needs npm 0.3.50+. |
 | `working-directory` | `.` | The app's folder in a monorepo. |
 | `mode` | `run` | `gate` enables the merge gate; `run` keeps the legacy scan-and-test check. |
 | `base` | pull request base / default branch | Base ref for the gate comparison and baseline regressions. |
 | `head` | checked-out commit | Head ref for the gate. |
+| `onboard` | `auto` | What to do with no verified contract: `auto` tries to build and verify one in CI; `off` reports `blocked`. |
 | `agent-label` | empty | When set with `agent-authors`, only run for PRs carrying this label or authored by a listed login. Empty means all PRs. |
 | `agent-authors` | empty | Comma-separated GitHub logins; combined with `agent-label` as either-match. Empty means all PRs. |
 | `fail-on` | `findings` | Legacy run mode only: `findings`, `incomplete`, or `never`. |
 | `comment` | `true` | Posts one summary comment on the PR and updates it on each run. Skipped for PRs from forks. |
 | `token` | `${{ github.token }}` | Token used only to post the comment and publish the gate check run. Needs `checks: write` for the gate check run and `pull-requests: write` for the comment. |
 
-Outputs are `state`, `verdict`, `conclusion`, `cause` and `receipt`. In gate mode a PR outside the optional agent-authored filter is skipped (`state=skipped`, `verdict=skipped`, `conclusion=skipped`) and does not fail.
+Outputs are `state`, `verdict`, `conclusion`, `cause`, `receipt`, `contract-origin`, `commit` (the commit actually tested) and `proof-link`. The `agenttwin-evidence` artifact holds `evidence.json` and the files needed to replay the receipt. In gate mode a PR outside the optional agent-authored filter is skipped (`state=skipped`, `verdict=skipped`, `conclusion=skipped`) and does not fail.
 
 ## Legacy run mode
 
@@ -112,7 +113,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: AgentTwin/agenttwin-action@v1
         with:
-          version: 0.3.50        # pin the CLI version
+          version: 0.3.49        # works today; use 0.3.50+ once published
           fail-on: findings      # or: incomplete, never
 ```
 
@@ -132,6 +133,8 @@ The `agenttwin-run/` folder holds the container-based scan action (no Node.js in
     fail-on: findings
 ```
 
+See [`agenttwin-run/README.md`](agenttwin-run/README.md) for its inputs and output.
+
 ## Pinning and versions
 
 - `@v1` tracks the latest v1-compatible copy of these actions.
@@ -148,7 +151,11 @@ The action scripts have no npm dependencies. Run the unit tests with Node 22+:
 
 ```sh
 node --test *.test.mjs
+node --test agenttwin-run/report.test.mjs
 ```
+
+The optional end-to-end check (`node pr-flow.e2e.mjs`) exercises the action against the fixture app and a real CLI; it
+is not part of the unit test run.
 
 ## License
 

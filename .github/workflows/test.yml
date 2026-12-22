@@ -16,7 +16,9 @@ jobs:
         with:
           node-version: '22'
       - name: Unit tests
-        run: node --test *.test.mjs
+        run: |
+          node --test *.test.mjs
+          node --test agenttwin-run/report.test.mjs
       - name: Validate action YAML
         run: |
           node -e "for (const f of ['action.yml','agenttwin-run/action.yml','examples/agenttwin-gate.yml']) { if (!require('fs').readFileSync(f,'utf8').trim()) process.exit(1) }"

@@ -2,7 +2,7 @@ name: AgentTwin check
 description: Run AgentTwin on a pull request against local twins of its services; report findings or run the contract verify gate with a proof receipt.
 inputs:
   version:
-    description: agenttwin version to run (pin one for reproducible checks).
+    description: agenttwin version to run (pin one for reproducible checks; default 0.3.50 needs the 0.3.50 npm release). Gate mode needs 0.3.50 or later, or "source" to run the CLI in the same checkout as this action.
     default: '0.3.50'
   working-directory:
     description: Folder of the app to test.
@@ -16,6 +16,9 @@ inputs:
   head:
     description: Head ref for the gate (defaults to the checked-out commit).
     default: ''
+  onboard:
+    description: Gate mode with no verified contract. auto tries to build and verify one in CI from declared expectations; off reports blocked.
+    default: auto
   agent-label:
     description: Only run for PRs carrying this label (with agent-authors, either match applies). Leave empty for all PRs.
     default: ''
@@ -47,6 +50,15 @@ outputs:
   receipt:
     description: Repository-relative path of the proof receipt written by the gate.
     value: ${{ steps.gate_report.outputs.receipt || '' }}
+  contract-origin:
+    description: Where the contract came from (committed, committed-verified-in-ci, auto-committed-oracles, auto-agent-on-base or none).
+    value: ${{ steps.gate_report.outputs.contract-origin || '' }}
+  commit:
+    description: The commit the gate actually tested.
+    value: ${{ steps.gate_report.outputs.commit || '' }}
+  proof-link:
+    description: Customer page for the receipt, when the page is reachable and the receipt tells the whole result.
+    value: ${{ steps.gate_report.outputs.proof-link || '' }}
 runs:
   using: composite
   steps:
@@ -69,6 +81,10 @@ runs:
         AT_MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
+        if [ "$AT_VERSION" = "source" ]; then
+          echo "AgentTwin version: source (runs the CLI from the action checkout; requires the AgentTwin/AgentTwin repository)"
+          exit 0
+        fi
         resolved="$(npm view "agenttwin@${AT_VERSION}" version 2>/dev/null | tail -n1 || true)"
         if [ -z "$resolved" ]; then
           echo "::error title=AgentTwin version unavailable::agenttwin@${AT_VERSION} is not published on npm yet (mode: ${AT_MODE}). Legacy run mode works with version: 0.3.49; gate mode requires 0.3.50+ once published. See https://www.npmjs.com/package/agenttwin."
@@ -107,16 +123,14 @@ runs:
         AT_VERSION: ${{ inputs.version }}
         AT_BASE: ${{ inputs.base }}
         AT_HEAD: ${{ inputs.head }}
+        AT_ONBOARD: ${{ inputs.onboard }}
         AGENTTWIN_OFFLINE: '1'
         CI: '1'
       run: |
         set +e
-        args=(gate --json)
-        if [ -n "$AT_BASE" ]; then args+=(--base "$AT_BASE"); fi
-        if [ -n "$AT_HEAD" ]; then args+=(--head "$AT_HEAD"); fi
-        npx --yes "agenttwin@${AT_VERSION}" "${args[@]}" > "$RUNNER_TEMP/agenttwin-gate-result.json" 2> "$RUNNER_TEMP/agenttwin-gate-log.txt"
-        code=$?
-        echo "code=$code" >> "$GITHUB_OUTPUT"
+        rm -rf "$RUNNER_TEMP/agenttwin-gate-result.json" "$RUNNER_TEMP/agenttwin-evidence"
+        # Runs "agenttwin gate --json", onboarding the repository first when it has no verified contract.
+        node "$GITHUB_ACTION_PATH/gate.mjs" "$RUNNER_TEMP" 2> "$RUNNER_TEMP/agenttwin-gate-log.txt"
         tail -n 60 "$RUNNER_TEMP/agenttwin-gate-log.txt"
         exit 0
     - name: Report verify gate
@@ -129,7 +143,7 @@ runs:
         AT_TOKEN: ${{ inputs.token }}
         GITHUB_TOKEN: ${{ inputs.token }}
         AT_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      run: node "$GITHUB_ACTION_PATH/gate-report.mjs" "$RUNNER_TEMP/agenttwin-gate-result.json" "${AT_CODE:-1}"
+      run: node "$GITHUB_ACTION_PATH/gate-report.mjs" "$RUNNER_TEMP/agenttwin-gate-result.json" "${AT_CODE:-1}" "$RUNNER_TEMP/agenttwin-evidence/evidence.json"
     - name: Comment on the pull request
       if: inputs.comment == 'true' && steps.scope.outputs.apply == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
       shell: bash
@@ -149,6 +163,15 @@ runs:
         name: agenttwin-proof-receipt
         path: ${{ inputs.working-directory }}/${{ steps.gate_report.outputs.receipt }}
         if-no-files-found: error
+        retention-days: 30
+    - name: Upload gate evidence
+      if: always() && inputs.mode == 'gate' && steps.gate_report.outputs.verdict != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: agenttwin-evidence
+        path: ${{ runner.temp }}/agenttwin-evidence
+        include-hidden-files: true
+        if-no-files-found: warn
         retention-days: 30
     - name: Result
       if: steps.report.outputs.fail == 'true' || steps.gate_report.outputs.fail == 'true'

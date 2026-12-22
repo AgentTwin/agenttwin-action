@@ -3,12 +3,15 @@
  * Turns `agenttwin gate --json` into the GitHub check summary, PR comment, outputs and optional check run.
  * Only fixed/clean succeeds. still-failing fails. could-not-verify is neutral and blocked is action_required;
  * neither is ever reported as success, and both carry the named cause.
- *   node gate-report.mjs <agenttwin-gate-result.json> <gate-exit-code>
+ *   node gate-report.mjs <agenttwin-gate-result.json> <gate-exit-code> [evidence.json]
  */
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { deflateRawSync } from 'node:zlib';
 
 export const MARKER = '<!-- agenttwin-check -->';
 export const CHECK_NAME = 'AgentTwin verify gate';
+export const PROOF_PAGE = 'https://agenttwin.si/proof/';
+const MAX_LINK = 8000;
 
 export function gateOutcome(gate) {
   const verdict = String(gate?.verdict ?? 'blocked');
@@ -70,10 +73,68 @@ export function gateOutcome(gate) {
 const cell = s => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ').slice(0, 300);
 const icon = conclusion => conclusion === 'success' ? '✅' : conclusion === 'failure' ? '❌' : conclusion === 'action_required' ? '⛔' : '⚠️';
 
-export function gateMarkdown(gate, exitCode) {
+const ORIGIN = {
+  committed: 'committed in this repository',
+  'committed-verified-in-ci': 'committed in this repository, verified for this commit in CI',
+  'auto-committed-oracles': 'generated in CI from outcomes this repository declares',
+  'auto-agent-on-base': 'written in CI by a coding agent on the base commit, before the pull request\'s code; not reviewed by a person',
+  none: 'none',
+};
+const code = value => `\`${cell(value).replace(/`/g, "'")}\``;
+
+/** Repository, commit, contract and counts, then what "correct" means and what was left unchecked. */
+export function evidenceMarkdown(evidence) {
+  const { commit, counts, contract, coverage } = evidence;
+  const tested = commit.tested ? code(commit.tested.slice(0, 12)) : 'unknown';
+  const merged = commit.pullRequestHead && commit.pullRequestHead !== commit.tested;
+  const workflows = counts.workflows ? `${counts.workflows.covered} of ${counts.workflows.discovered} discovered workflows · ` : '';
+  const lines = [
+    '| | |', '| --- | --- |',
+    `| Repository | ${cell(evidence.repository ?? 'local')}${evidence.pullRequest?.number ? ` #${evidence.pullRequest.number}` : ''} |`,
+    `| Commit tested | ${tested}${merged ? `${commit.containsPullRequestHead ? ', which contains' : ', not'} pull request head ${code(commit.pullRequestHead.slice(0, 12))}` : ''}${commit.base ? ` · base ${code(commit.base.slice(0, 12))}` : ''} |`,
+    `| Contract | ${ORIGIN[contract.origin] ?? cell(contract.origin)} |`,
+    `| Checked | ${contract.met === false ? `${workflows}the declared outcome was not met` : `${workflows}${counts.episodes.passed}/${counts.episodes.total} episodes passed · ${counts.checks.passed}/${counts.checks.total} checks passed · ${counts.faults.fired}/${counts.faults.injected} faults fired · ${counts.regressions.passed}/${counts.regressions.total} permanent regressions passed`} |`,
+    '',
+  ];
+  if (contract.expectations.length) {
+    lines.push('**What counts as correct**', '');
+    for (const e of contract.expectations.slice(0, 10)) {
+      const where = e.where ? ` where ${code(JSON.stringify(e.where))}` : '';
+      const source = e.source ? `${cell(e.source.kind)}: ${code(e.source.ref)}` : 'no independent source declared';
+      lines.push(`- ${code(e.entry || e.episodeId)}: ${e.count}${e.change === 'new' ? ' new' : ''} in ${code(`${e.port} ${e.path}`)}${where} (${source})`);
+    }
+    if (contract.expectations.length > 10) lines.push(`- and ${contract.expectations.length - 10} more in the evidence file`);
+    lines.push('');
+  }
+  if (contract.changedInPullRequest.length)
+    lines.push('**This pull request changes what counts as correct. Review it:**', '', ...contract.changedInPullRequest.slice(0, 10).map(change => `- ⚠️ ${cell(change)}`), '');
+  if (coverage?.uncovered.length)
+    lines.push(`Not checked: ${coverage.uncovered.slice(0, 10).map(code).join(', ')}${coverage.uncovered.length > 10 ? ` and ${coverage.uncovered.length - 10} more` : ''}.`, '');
+  if (evidence.alsoFailsOnBase.length && !evidence.pass)
+    lines.push(`Already present on the base commit: ${evidence.alsoFailsOnBase.slice(0, 5).map(f => `${code(f.episodeId)} under ${code(f.faultId)}`).join(', ')}.`, '');
+  if (evidence.nextSteps.length) lines.push('**Next step**', '', ...evidence.nextSteps.map(step => `- ${step}`), '');
+  return lines;
+}
+
+/**
+ * A link a customer can open to read the receipt. The receipt travels in the URL fragment, which browsers do not send.
+ * None when the receipt alone would tell a different story from this check: it lacks the cause, or the tree was modified.
+ */
+export function proofLink(evidence) {
+  const receipt = evidence?.receipt;
+  if (!receipt?.document || receipt.recordsCause === false || evidence.commit.trackedFilesModified !== false) return undefined;
+  const pull = evidence.pullRequest?.number;
+  const source = evidence.repository ? `${evidence.repository}${pull ? `#${pull}` : ''}` : undefined;
+  const link = `${PROOF_PAGE}#receipt=${deflateRawSync(JSON.stringify({ receipt: receipt.document, source })).toString('base64url')}`;
+  return link.length <= MAX_LINK ? link : undefined;
+}
+
+export function gateMarkdown(gate, exitCode, evidence, link) {
   const o = gateOutcome(gate);
   const lines = [MARKER, `### ${icon(o.conclusion)} AgentTwin verify gate · ${o.verdict}`, '', o.headline, ''];
   if (!gate) return lines.join('\n');
+  if (evidence) lines.push(...evidenceMarkdown(evidence));
+  if (link) lines.push(`[Open this receipt as a page you can send to a customer](${link})`, '');
   const episodes = Array.isArray(gate.episodes) ? gate.episodes : [];
   const faults = Array.isArray(gate.faults) ? gate.faults : [];
   const regressions = Array.isArray(gate.regressions) ? gate.regressions : [];
@@ -108,8 +169,11 @@ export function gateMarkdown(gate, exitCode) {
   }
 
   if (gate.receipt && typeof gate.receipt === 'object') {
-    const signed = gate.receipt.signed ? 'signed Ed25519' : 'unsigned (hash only)';
+    const signed = gate.receipt.signed ? 'Ed25519 signature present, signer identity not checked' : 'unsigned (hash only)';
     lines.push(`<sub>Proof receipt: \`${cell(gate.receipt.path ?? gate.receipt.id)}\` · ${signed} · hash ${cell(String(gate.receipt.hash ?? '').slice(0, 16))} · re-check with \`npx agenttwin check-receipt ${cell(gate.receipt.path ?? '<receipt.json>')} --replay\`</sub>`);
+    if (evidence?.receipt?.recordsCause === false) lines.push('', '<sub>That receipt records only that the gate was blocked. The cause above and the declared outcome are in the agenttwin-evidence artifact.</sub>');
+  } else if (evidence?.withheldReceipt) {
+    lines.push(`<sub>The gate wrote a ${cell(evidence.withheldReceipt.verdict)} receipt, which is withheld because this result was not accepted.</sub>`);
   } else if (gate) {
     lines.push(`<sub>No proof receipt was produced (gate exit ${cell(exitCode)}).</sub>`);
   }
@@ -159,7 +223,9 @@ async function publishCheckRun(gate, o, summary, env = process.env) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const [file, code = '0'] = process.argv.slice(2);
+  const [file, code = '0', evidenceFile] = process.argv.slice(2);
+  let evidence;
+  try { evidence = JSON.parse(readFileSync(evidenceFile, 'utf8')); } catch { evidence = undefined; }
   let gate;
   try { gate = JSON.parse(readFileSync(file, 'utf8')); } catch { gate = undefined; }
   const effectiveGate = gate ?? {
@@ -174,7 +240,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     receipt: null,
   };
   const o = gateOutcome(effectiveGate);
-  const body = gateMarkdown(effectiveGate, Number(code));
+  // Only the page's own address is requested, and no link is shown while it does not answer.
+  const candidate = proofLink(evidence);
+  const link = candidate && await fetch(PROOF_PAGE, { method: 'HEAD', signal: AbortSignal.timeout(5000) }).then(r => r.ok, () => false) ? candidate : undefined;
+  const body = gateMarkdown(effectiveGate, Number(code), evidence, link);
   writeFileSync('agenttwin-comment.md', body + '\n');
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, body + '\n');
   if (process.env.GITHUB_OUTPUT) {
@@ -187,6 +256,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       `fail=${o.fail}`,
       `cause=${String(o.cause ?? '').replace(/\n/g, ' ').slice(0, 500)}`,
       `receipt=${receipt}`,
+      `contract-origin=${evidence?.contract.origin ?? 'none'}`,
+      `commit=${evidence?.commit.tested ?? ''}`,
+      `proof-link=${link ?? ''}`,
     ].join('\n') + '\n');
   }
   try {

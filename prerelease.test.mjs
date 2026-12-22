@@ -18,4 +18,13 @@ test('action checks the requested CLI version is published before running', () =
   assert.match(action, /id: preflight/);
   assert.match(action, /npm view "agenttwin@\$\{AT_VERSION\}" version/);
   assert.match(action, /not published on npm yet/);
+  assert.match(action, /if \[ "\$AT_VERSION" = "source" \]/);
+});
+
+test('README documents the zero-config gate and evidence artifact from main', () => {
+  assert.match(readme, /onboard: auto|`onboard` \| `auto`/);
+  assert.match(readme, /agenttwin-evidence/);
+  assert.match(readme, /contract-origin/);
+  assert.match(readme, /AgentTwin\/agenttwin-action@v1/);
+  assert.doesNotMatch(readme, /AgentTwin\/AgentTwin\/\.github\/actions\/agenttwin-check@main/);
 });

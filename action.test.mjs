@@ -18,9 +18,19 @@ test('gate mode runs the gate, reports it, and uploads the proof receipt artifac
   assert.match(action, /node "\$GITHUB_ACTION_PATH\/scope\.mjs"/);
 });
 
+test('the gate step fails closed and hands its evidence to the report and the artifact', () => {
+  assert.match(action, /node "\$GITHUB_ACTION_PATH\/gate\.mjs" "\$RUNNER_TEMP"/);
+  for (const name of ['AT_VERSION', 'AT_BASE', 'AT_HEAD', 'AT_ONBOARD']) assert.match(action, new RegExp(`${name}: \\$\\{\\{ inputs\\.`));
+  assert.match(action, /rm -rf "\$RUNNER_TEMP\/agenttwin-gate-result\.json"/);
+  assert.match(action, /"\$\{AT_CODE:-1\}" "\$RUNNER_TEMP\/agenttwin-evidence\/evidence\.json"/);
+  assert.match(action, /name: agenttwin-evidence\n\s+path: .*agenttwin-evidence\n\s+include-hidden-files: true/);
+  const gateStep = action.slice(action.indexOf('id: gate_run'), action.indexOf('id: gate_report'));
+  assert.doesNotMatch(gateStep, /inputs\.token|GITHUB_TOKEN/, 'pull request code runs in this step');
+});
+
 test('action inputs and outputs expose the gate result and optional agent filter', () => {
-  for (const input of ['mode:', 'agent-label:', 'agent-authors:', 'base:', 'head:']) assert.ok(action.includes(input), `missing ${input}`);
-  for (const output of ['verdict:', 'conclusion:', 'cause:', 'receipt:']) assert.ok(action.includes(output), `missing ${output}`);
+  for (const input of ['mode:', 'agent-label:', 'agent-authors:', 'base:', 'head:', 'onboard:']) assert.ok(action.includes(input), `missing ${input}`);
+  for (const output of ['verdict:', 'conclusion:', 'cause:', 'receipt:', 'contract-origin:', 'commit:']) assert.ok(action.includes(output), `missing ${output}`);
   assert.match(readme, /mode: gate/);
   assert.match(readme, /agent-label:/);
   assert.match(readme, /agent-authors:/);

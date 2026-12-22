@@ -18,6 +18,8 @@ jobs:
         with:
           version: 0.3.50        # pin the CLI version (npm agenttwin 0.3.50+)
           mode: gate
+          # Optional: what to do with no verified contract: auto (default) or off.
+          # onboard: auto
           # Optional: apply only to agent-authored PRs. Default is all PRs.
           # agent-label: agent-authored
           # agent-authors: dependabot[bot],my-coding-agent
