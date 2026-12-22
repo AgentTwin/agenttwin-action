@@ -13,11 +13,12 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliCommand } from './gate.mjs';
+import { proofLink } from './gate-report.mjs';
 import { runAction } from './fixture/run-action.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -97,30 +98,56 @@ function assertStopped(run, cause) {
   assert.match(run.summary, cause);
 }
 
-test('a fresh repository with nobody to declare an outcome is blocked, naming the workflow and why', () => {
+function assertNotSetUp(run, previewCause) {
+  assert.equal(run.failed, false, run.log);
+  assert.equal(run.outputs.state, 'not-set-up');
+  assert.equal(run.outputs.verdict, 'not-set-up');
+  assert.equal(run.outputs.conclusion, 'neutral');
+  assert.equal(run.checkRun.conclusion, 'neutral');
+  assert.match(run.checkRun.output.title, /NOT tested against agreed outcomes/);
+  assert.match(run.checkRun.output.title, /no contract is merged on the base branch/);
+  assert.equal(run.outputs.receipt, '');
+  assert.equal(run.outputs['proof-link'], '');
+  assert.equal(run.artifacts['agenttwin-proof-receipt'], undefined);
+  assert.equal(run.evidence.verdict, 'not-set-up');
+  assert.equal(run.evidence.conclusion, 'neutral');
+  assert.equal(run.evidence.pass, false);
+  assert.equal(run.evidence.receipt, null);
+  assert.equal(proofLink(run.evidence), undefined);
+  assert.match(run.summary, /No proof receipt was issued/);
+  assert.doesNotMatch(run.summary, /Proof receipt:/);
+  if (previewCause) {
+    assert.match(run.evidence.preview.cause, previewCause);
+    assert.match(run.summary, previewCause);
+  }
+}
+
+test('a fresh repository with no contract is not-set-up and previews the missing outcome without blocking', () => {
   const run = check(pullRequest('rename-local', editApp('const { reference, amount } = req.body;', 'const { reference, amount } = req.body ?? {};')), { agent: false });
-  assertStopped(run, /no independent expected outcome is declared for POST \/orders.*no coding agent is signed in on this runner/);
-  assert.equal(run.outputs.verdict, 'blocked');
-  assert.equal(run.checkRun.conclusion, 'action_required');
+  assertNotSetUp(run, /no independent expected outcome is declared for POST \/orders.*no coding agent is signed in on this runner/);
   assert.equal(run.evidence.contract.origin, 'none');
+  assert.equal(run.evidence.preview.verdict, 'blocked');
   assert.deepEqual(run.evidence.coverage.uncovered, ['POST /orders']);
+  assert.match(run.evidence.nextSteps.join(' '), /npx agenttwin contract.*commit \.agenttwin\/contract\.json/);
 });
 
-test('an order that is acknowledged but never saved passes the app\'s tests and is stopped by the gate', () => {
+test('an order that is acknowledged but never saved fails the not-set-up preview while the app tests pass', () => {
   const head = pullRequest('acknowledge-only', editApp(WRITE, 'void amount;'));
   const run = check(head);
   assert.equal(spawnSync('npm', ['test'], { cwd: run.workspace }).status, 0, 'the app\'s own tests must pass on the seeded change');
-  assertStopped(run, /met on base .* not met by this pull request: POST \/orders answered HTTP 201 but nothing was written in postgres orders: 0 of 1 expected/);
+  assertNotSetUp(run, /not met by this pull request: POST \/orders answered HTTP 201 but nothing was written in postgres orders: 0 of 1 expected/);
   assert.equal(run.evidence.commit.tested, head);
+  assert.equal(run.evidence.preview.verdict, 'blocked');
   assert.equal(JSON.parse(readFileSync(join(run.artifacts['agenttwin-evidence'], 'unmet-contract.json'), 'utf8')).episodes[0].outcome.count, 1);
 });
 
-test('an order saved twice is stopped, and the expected count is not raised to match', () => {
+test('an order saved twice is shown as a failing not-set-up preview, and the expected count is not raised', () => {
   const run = check(pullRequest('retry-write', editApp(WRITE, `for (let attempt = 0; attempt < 2; attempt++) ${WRITE}`)));
-  assertStopped(run, /POST \/orders should leave 1 matching record in postgres orders and left 2 \(expected count from request-key input\.reference\)/);
+  assertNotSetUp(run, /POST \/orders should leave 1 matching record in postgres orders and left 2 \(expected count from request-key input\.reference\)/);
+  assert.equal(run.evidence.preview.verdict, 'blocked');
 });
 
-test('an outcome the repository commits is used without any agent, and holds the pull request to it', () => {
+test('an outcome the repository commits is previewed without any agent, and holds the pull request to it after merge', () => {
   git(origin, 'checkout', '-q', '-b', 'with-oracle', 'main');
   mkdirSync(join(origin, '.agenttwin'));
   mkdirSync(join(origin, 'expected'));
@@ -139,42 +166,37 @@ test('an outcome the repository commits is used without any agent, and holds the
   git(origin, 'checkout', '-q', 'main');
 
   const good = check(pullRequest('oracle-good', editApp('export const app', '// Orders HTTP API.\nexport const app'), 'with-oracle'), { agent: false, base: 'with-oracle' });
-  assert.equal(good.failed, false, good.log);
+  assertNotSetUp(good);
   assert.equal(good.evidence.contract.origin, 'auto-committed-oracles');
+  assert.equal(good.evidence.preview.verdict, 'clean');
+  assert.equal(good.evidence.preview.contractVerified, true);
   assert.deepEqual(good.evidence.contract.expectations[0].source, { kind: 'declared-count', ref: 'expected/orders.json#assertions/0' });
+  assert.ok(existsSync(join(good.artifacts['agenttwin-evidence'], '.agenttwin', 'contract.json')));
 
   const twice = check(pullRequest('oracle-twice', editApp(WRITE, `${WRITE} ${WRITE}`), 'with-oracle'), { base: 'with-oracle' });
-  assertStopped(twice, /declared in \.agenttwin\/batch\.json are not met: .* left 2/);
+  assertNotSetUp(twice, /declared in \.agenttwin\/batch\.json are not met: .* left 2/);
+  assert.equal(twice.evidence.preview.verdict, 'blocked');
 });
 
 let fixed;
-test('the fixed pull request passes with a receipt that replays from a fresh clone', () => {
+let passing;
+test('the fixed pull request with no merged contract is a not-set-up clean preview and offers the generated contract', () => {
   const head = pullRequest('validate-amount', editApp(WRITE, `if (!Number.isInteger(amount)) return res.status(400).json({ error: 'amount must be an integer' });\n  ${WRITE}`));
   fixed = check(head);
-  assert.equal(fixed.failed, false, fixed.log);
-  assert.deepEqual([fixed.outputs.verdict, fixed.outputs.conclusion, fixed.checkRun.conclusion, fixed.checkRun.head_sha], ['clean', 'success', 'success', head]);
+  assertNotSetUp(fixed);
+  assert.match(fixed.evidence.nextSteps.join(' '), /agenttwin-evidence.*commit/);
+  assert.equal(fixed.evidence.preview.verdict, 'clean', fixed.log);
+  assert.equal(fixed.evidence.preview.contractVerified, true, fixed.log);
   const { evidence } = fixed;
   assert.equal(evidence.contract.origin, 'auto-agent-on-base');
   assert.equal(evidence.contract.expectationsDeclaredAt, mainSha);
   assert.deepEqual(evidence.counts.workflows, { discovered: 1, covered: 1, uncovered: 0 });
   assert.deepEqual(evidence.contract.expectations[0].source, { kind: 'request-key', ref: 'input.reference' });
   assert.ok(evidence.counts.checks.passed > 0 && evidence.counts.checks.failed === 0);
-  assert.equal(evidence.receipt.document.schema, 'agenttwin/proof-receipt-v1');
-  assert.match(fixed.outputs['proof-link'], /^https:\/\/agenttwin\.si\/proof\/#receipt=/);
-
-  const clone = join(root, 'replay'), cli = cliCommand({ AT_VERSION: 'source' });
-  git(root, 'clone', '-q', origin, clone);
-  git(clone, 'checkout', '-q', '--detach', evidence.replay.commit);
-  cpSync(join(fixed.artifacts['agenttwin-evidence'], '.agenttwin'), join(clone, '.agenttwin'), { recursive: true });
-  const replay = () => {
-    const run = spawnSync(cli[0], [...cli.slice(1), 'check-receipt', evidence.receipt.path, '--replay', '--json'], { cwd: clone, encoding: 'utf8', env: { ...process.env, AGENTTWIN_OFFLINE: '1', CI: '1' } });
-    return JSON.parse(run.stdout);
-  };
-  const valid = replay();
-  assert.deepEqual([valid.result, valid.replayed?.verdict], ['valid', 'clean'], JSON.stringify(valid));
-  // The same receipt must not reproduce on the seeded change.
-  writeFileSync(join(clone, 'app.js'), git(origin, 'show', 'acknowledge-only:app.js') + '\n');
-  assert.equal(replay().result, 'does-not-reproduce');
+  assert.equal(evidence.receipt, null);
+  assert.equal(evidence.replay, null);
+  assert.ok(existsSync(join(fixed.artifacts['agenttwin-evidence'], '.agenttwin', 'contract.json')), 'generated contract is offered to commit');
+  assert.ok(existsSync(join(fixed.artifacts['agenttwin-evidence'], '.agenttwin', 'contract-results.json')), 'generated results are offered to commit');
 });
 
 test('with that contract committed, the gate judges as before and a deleted contract is not a way around it', () => {
@@ -187,6 +209,10 @@ test('with that contract committed, the gate judges as before and a deleted cont
   const good = check(pullRequest('comment-only', editApp('export const app', '// Orders HTTP API.\nexport const app')), { agent: false });
   assert.equal(good.failed, false, good.log);
   assert.equal(good.evidence.contract.origin, 'committed');
+  assert.deepEqual([good.outputs.state, good.outputs.verdict, good.outputs.conclusion, good.checkRun.conclusion], ['passed', 'clean', 'success', 'success']);
+  assert.match(good.outputs['proof-link'], /^https:\/\/agenttwin\.si\/proof\/#receipt=/);
+  assert.equal(good.evidence.receipt.document.schema, 'agenttwin/proof-receipt-v1');
+  passing = good;
 
   const bad = check(pullRequest('acknowledge-only-again', editApp(WRITE, 'void amount;')), { agent: false });
   assertStopped(bad, /POST \/orders answered HTTP 201 but nothing was written in postgres orders/);
@@ -201,8 +227,39 @@ test('with that contract committed, the gate judges as before and a deleted cont
     writeFileSync(file, JSON.stringify(contract, null, 2));
   }), { agent: false });
   assertStopped(raised, /changes what counts as correct/);
-  assert.match(raised.summary, /count 1 → 2/);
+  assert.match(raised.summary, /episodes\.create-order\.outcome\.count changed \(1 → 2\)/);
   assert.ok(readdirSync(raised.artifacts['agenttwin-evidence']).includes('evidence.json'));
+});
+
+test('an old fork from before setup was merged is blocked and told to update its branch', () => {
+  const old = check(git(origin, 'rev-parse', 'validate-amount'), { agent: false });
+  assertStopped(old, /update your branch/);
+  assert.deepEqual([old.outputs.state, old.outputs.verdict, old.outputs.conclusion], ['blocked', 'blocked', 'action_required']);
+  assert.match(old.evidence.nextSteps.join(' '), /Update your branch.*merge or rebase/);
+  assert.equal(old.outputs.receipt, '');
+  assert.equal(old.evidence.receipt, null);
+});
+
+test('a judged passing pull request publishes a receipt that replays from a fresh clone', () => {
+  const { evidence } = passing;
+  assert.equal(evidence.receipt.document.schema, 'agenttwin/proof-receipt-v1');
+  assert.equal(passing.outputs.receipt, evidence.receipt.path);
+  const clone = join(root, 'replay'), cli = cliCommand({ AT_VERSION: 'source' });
+  git(root, 'clone', '-q', origin, clone);
+  git(clone, 'checkout', '-q', '--detach', evidence.replay.commit);
+  cpSync(join(passing.artifacts['agenttwin-evidence'], '.agenttwin'), join(clone, '.agenttwin'), { recursive: true });
+  const replay = () => {
+    const run = spawnSync(cli[0], [...cli.slice(1), 'check-receipt', evidence.receipt.path, '--replay', '--json'], { cwd: clone, encoding: 'utf8', env: { ...process.env, AGENTTWIN_OFFLINE: '1', CI: '1' } });
+    return JSON.parse(run.stdout);
+  };
+  const valid = replay();
+  assert.deepEqual([valid.result, valid.replayed?.verdict], ['valid', 'clean'], JSON.stringify(valid));
+  // The same receipt must not still validate on the seeded change.
+  for (const file of ['app.js'])
+    writeFileSync(join(clone, file), git(origin, 'show', `acknowledge-only-again:${file}`) + '\n');
+  const changed = replay();
+  assert.notEqual(changed.result, 'valid');
+  assert.ok(['does-not-reproduce', 'could-not-replay'].includes(changed.result), JSON.stringify(changed));
 });
 
 test('a pull request that changes the input an outcome is checked with is stopped', () => {
@@ -213,8 +270,8 @@ test('a pull request that changes the input an outcome is checked with is stoppe
     writeFileSync(file, JSON.stringify(contract, null, 2));
   });
   const run = check(head, { agent: false });
-  assertStopped(run, /changes what counts as correct \(episode create-order changed its test input\)/);
+  assertStopped(run, /changes what counts as correct.*episodes\.create-order\.input\.amount changed \(1250 → 500\)/);
   assert.equal(run.outputs.verdict, 'could-not-verify');
-  assert.equal(run.checkRun.conclusion, 'neutral');
-  assert.equal(run.evidence.gateVerdict, 'clean');
+  assert.equal(run.checkRun.conclusion, 'action_required');
+  assert.equal(run.evidence.gateVerdict, 'could-not-verify');
 });

@@ -117,25 +117,98 @@ export function passProblem({ gate, exitCode, contract, receipt, receiptCheck, c
   return undefined;
 }
 
-const canonical = value => Array.isArray(value) ? value.map(canonical)
-  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
-// Key order in JSON is not a change to what an outcome expects.
-const same = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+const contractObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const MOVING_TOP_LEVEL = new Set(['verification', 'gaps', 'gapResolution']);
+const IDENTIFIER = /^[A-Za-z_$][\w$-]*$/;
+const plainContract = value => Array.isArray(value) ? value.map(plainContract)
+  : contractObject(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, plainContract(value[key])])) : value;
+// Key order in JSON is not a change to what a contract requires.
+const sameContract = (a, b) => JSON.stringify(plainContract(a)) === JSON.stringify(plainContract(b));
+const showContractValue = value => {
+  const text = JSON.stringify(value);
+  return text === undefined ? 'undefined' : text.length > 120 ? `${text.slice(0, 117)}...` : text;
+};
+const contractPath = (base, key) => base ? (IDENTIFIER.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`) : key;
+const stringList = value => Array.isArray(value) && value.every(item => typeof item === 'string') ? [...value].sort() : undefined;
 
-/** A pull request may edit the contract that judges it. That is allowed, and always shown. */
+function diffContractValue(before, after, path, changes) {
+  if (sameContract(before, after)) return;
+  if (contractObject(before) && contractObject(after)) {
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (path === 'repo' && key === 'commit') continue;
+      const next = contractPath(path, key);
+      if (!Object.hasOwn(after, key)) { changes.push(`${next} removed (was ${showContractValue(before[key])})`); continue; }
+      if (!Object.hasOwn(before, key)) { changes.push(`${next} added (${showContractValue(after[key])})`); continue; }
+      diffContractValue(before[key], after[key], next, changes);
+    }
+    return;
+  }
+  if (Array.isArray(before) && Array.isArray(after)) {
+    const keyed = list => list.length > 0 && list.every(item => contractObject(item) && typeof item.id === 'string') && new Set(list.map(item => item.id)).size === list.length;
+    if (keyed(before) && keyed(after)) {
+      const byId = new Map(before.map(item => [item.id, item]));
+      const afterById = new Map(after.map(item => [item.id, item]));
+      for (const [id, item] of byId) {
+        const next = contractPath(path, id);
+        if (!afterById.has(id)) { changes.push(`${next} removed (was ${showContractValue(item)})`); continue; }
+        diffContractValue(item, afterById.get(id), next, changes);
+      }
+      for (const [id, item] of afterById) if (!byId.has(id)) changes.push(`${contractPath(path, id)} added (${showContractValue(item)})`);
+      return;
+    }
+    const count = Math.max(before.length, after.length);
+    for (let i = 0; i < count; i++) {
+      const next = `${path}[${i}]`;
+      if (i >= after.length) { changes.push(`${next} removed (was ${showContractValue(before[i])})`); continue; }
+      if (i >= before.length) { changes.push(`${next} added (${showContractValue(after[i])})`); continue; }
+      diffContractValue(before[i], after[i], next, changes);
+    }
+    return;
+  }
+  changes.push(`${path} changed (${showContractValue(before)} → ${showContractValue(after)})`);
+}
+
+function episodeContractChanges(before, after, id, changes) {
+  const base = `episodes.${id}`;
+  if (before.faults !== undefined || after.faults !== undefined) {
+    if (before.faults === undefined) changes.push(`${base}.faults added (${showContractValue(after.faults)})`);
+    else if (after.faults === undefined) changes.push(`${base}.faults removed (was ${showContractValue(before.faults)})`);
+    else {
+      const was = stringList(before.faults) ?? [], is = stringList(after.faults) ?? [];
+      if (JSON.stringify(was) !== JSON.stringify(is)) changes.push(`${base}.faults changed (${showContractValue(was)} → ${showContractValue(is)})`);
+    }
+  }
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (key === 'id' || key === 'faults') continue;
+    const next = contractPath(base, key);
+    if (!Object.hasOwn(before, key)) { changes.push(`${next} added (${showContractValue(after[key])})`); continue; }
+    if (!Object.hasOwn(after, key)) { changes.push(`${next} removed (was ${showContractValue(before[key])})`); continue; }
+    diffContractValue(before[key], after[key], next, changes);
+  }
+}
+
+/** What a pull request changed about what counts as correct in `.agenttwin/contract.json`: every field except what
+ *  legitimately moves (`repo.commit`, `verification`, `gaps`, `gapResolution`) and a new episode. Always shown. */
 export function expectationChanges(before, after) {
-  if (!before?.episodes || !after?.episodes) return [];
+  if (!contractObject(before) || !contractObject(after)) return [];
   const changes = [];
-  const next = new Map(after.episodes.map(episode => [episode.id, episode]));
-  for (const episode of before.episodes) {
-    const now = next.get(episode.id);
-    if (!now) { changes.push(`episode ${episode.id} was removed`); continue; }
-    if (!same(now.outcome, episode.outcome))
-      changes.push(`episode ${episode.id} changed its expected outcome (count ${episode.outcome?.count} → ${now.outcome?.count})`);
-    if (!same(now.input, episode.input)) changes.push(`episode ${episode.id} changed its test input`);
-    if (!same(now.entry, episode.entry)) changes.push(`episode ${episode.id} changed its entry point`);
-    const dropped = (episode.faults ?? []).filter(fault => !(now.faults ?? []).includes(fault));
-    if (dropped.length) changes.push(`episode ${episode.id} no longer injects ${dropped.join(', ')}`);
+  const beforeEpisodes = Array.isArray(before.episodes) ? before.episodes : [];
+  const afterEpisodes = Array.isArray(after.episodes) ? after.episodes : [];
+  if (Array.isArray(before.episodes) || Array.isArray(after.episodes)) {
+    const byId = new Map(afterEpisodes.filter(contractObject).map(episode => [String(episode.id), episode]));
+    for (const episode of beforeEpisodes) {
+      if (!contractObject(episode)) continue;
+      const id = String(episode.id);
+      const now = byId.get(id);
+      if (!now) { changes.push(`episode ${id} was removed`); continue; }
+      episodeContractChanges(episode, now, id, changes);
+    }
+  }
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (key === 'episodes' || MOVING_TOP_LEVEL.has(key)) continue;
+    if (!Object.hasOwn(before, key)) { changes.push(`${contractPath('', key)} added (${showContractValue(after[key])})`); continue; }
+    if (!Object.hasOwn(after, key)) { changes.push(`${contractPath('', key)} removed (was ${showContractValue(before[key])})`); continue; }
+    diffContractValue(before[key], after[key], key, changes);
   }
   return changes;
 }
@@ -166,15 +239,19 @@ function counts(gate, workflowCoverage) {
 }
 
 export function nextSteps(gate, onboarding) {
+  if (gate.verdict === 'not-set-up') return onboarding.nextSteps?.length ? onboarding.nextSteps : [
+    'Run `npx agenttwin contract` with your coding agent, review the expected outcomes it declares, and commit .agenttwin/contract.json with .agenttwin/contract-results.json on the base branch.',
+  ];
   if (passes(gate)) return [];
   if (gate.verdict === 'still-failing') return ['Fix the failing outcome named above and push again.'];
   if (onboarding.nextSteps?.length) return onboarding.nextSteps;
   return ['Resolve the named cause, then push again. `npx agenttwin contract` shows the same gaps locally with a suggested fix for each.'];
 }
 
-export function buildEvidence({ gate, rawVerdict, rawCause, withheldReceipt, contract, receipt, receiptCheck, onboarding, checkout, workflowCoverage, changedFiles, contractChanges, context, createdAt = new Date().toISOString() }) {
+export function buildEvidence({ gate, rawVerdict, rawCause, withheldReceipt, contract, receipt, receiptCheck, onboarding, checkout, workflowCoverage, changedFiles, contractChanges, context, preview = null, baseTip = null, createdAt = new Date().toISOString() }) {
   const outcome = gateOutcome(gate);
   const causeAdded = !!onboarding.attempted && !onboarding.ready;
+  const notSetUp = gate.verdict === 'not-set-up';
   return {
     schema: EVIDENCE_SCHEMA,
     createdAt,
@@ -184,6 +261,7 @@ export function buildEvidence({ gate, rawVerdict, rawCause, withheldReceipt, con
     commit: {
       tested: gate.repo?.commit ?? null,
       base: gate.base ?? null,
+      baseTip: baseTip ?? null,
       pullRequestHead: checkout?.pullRequestHead ?? null,
       containsPullRequestHead: checkout?.containsPullRequestHead ?? null,
       trackedFilesModified: gate.repo?.dirty ?? null,
@@ -194,12 +272,16 @@ export function buildEvidence({ gate, rawVerdict, rawCause, withheldReceipt, con
     cause: outcome.cause ?? null,
     causeDetail: rawCause && rawCause !== outcome.cause ? oneLine(rawCause, 4000) : null,
     gateVerdict: rawVerdict ?? null,
+    preview: preview ?? null,
     contract: {
       origin: onboarding.origin,
       expectationsDeclaredAt: onboarding.expectationsDeclaredAt ?? null,
       sha256: gate.contract?.sha256 ?? null,
       verified: gate.contract?.verified === true,
-      met: outcome.pass ? true : onboarding.unmet ? false : null,
+      comparedWithBase: gate.contract?.comparedWithBase ?? null,
+      met: notSetUp
+        ? (onboarding.unmet || preview?.verdict === 'still-failing' ? false : null)
+        : outcome.pass ? true : onboarding.unmet ? false : null,
       expectations: (contract?.episodes ?? []).map(expectation),
       changedInPullRequest: contractChanges ?? [],
     },

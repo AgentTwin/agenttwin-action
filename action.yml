@@ -17,7 +17,7 @@ inputs:
     description: Head ref for the gate (defaults to the checked-out commit).
     default: ''
   onboard:
-    description: Gate mode with no verified contract. auto tries to build and verify one in CI from declared expectations; off reports blocked.
+    description: Gate mode with no verified contract. auto runs setup as a preview when the base branch has no merged contract; off skips automatic setup (a base branch without a contract still reports not-set-up).
     default: auto
   agent-label:
     description: Only run for PRs carrying this label (with agent-authors, either match applies). Leave empty for all PRs.
@@ -36,19 +36,19 @@ inputs:
     default: ${{ github.token }}
 outputs:
   state:
-    description: In run mode tested, findings, partly-tested or couldnt-run; in gate mode passed, failed, could-not-verify, blocked or skipped.
+    description: In run mode tested, findings, partly-tested or couldnt-run; in gate mode passed, failed, could-not-verify, blocked, not-set-up or skipped.
     value: ${{ steps.gate_report.outputs.state || steps.report.outputs.state || steps.scope.outputs.state || 'skipped' }}
   verdict:
-    description: Gate verdict (fixed, clean, still-failing, could-not-verify or blocked).
+    description: Gate verdict (fixed, clean, still-failing, could-not-verify, blocked or not-set-up).
     value: ${{ steps.gate_report.outputs.verdict || '' }}
   conclusion:
-    description: Gate check conclusion (success, failure, neutral or action_required).
+    description: Gate check conclusion (success, failure, action_required or neutral).
     value: ${{ steps.gate_report.outputs.conclusion || '' }}
   cause:
-    description: Named cause when the gate result is could-not-verify or blocked.
+    description: Named cause for not-set-up, could-not-verify or blocked.
     value: ${{ steps.gate_report.outputs.cause || '' }}
   receipt:
-    description: Repository-relative path of the proof receipt written by the gate.
+    description: Repository-relative path of the proof receipt written by the gate (empty for not-set-up).
     value: ${{ steps.gate_report.outputs.receipt || '' }}
   contract-origin:
     description: Where the contract came from (committed, committed-verified-in-ci, auto-committed-oracles, auto-agent-on-base or none).
@@ -57,7 +57,7 @@ outputs:
     description: The commit the gate actually tested.
     value: ${{ steps.gate_report.outputs.commit || '' }}
   proof-link:
-    description: Customer page for the receipt, when the page is reachable and the receipt tells the whole result.
+    description: Customer page for the receipt, when the page is reachable and the receipt tells the whole result (empty for not-set-up).
     value: ${{ steps.gate_report.outputs.proof-link || '' }}
 runs:
   using: composite
@@ -130,6 +130,7 @@ runs:
         set +e
         rm -rf "$RUNNER_TEMP/agenttwin-gate-result.json" "$RUNNER_TEMP/agenttwin-evidence"
         # Runs "agenttwin gate --json", onboarding the repository first when it has no verified contract.
+        # When the base branch tip has no merged contract the result is not-set-up (neutral preview).
         node "$GITHUB_ACTION_PATH/gate.mjs" "$RUNNER_TEMP" 2> "$RUNNER_TEMP/agenttwin-gate-log.txt"
         tail -n 60 "$RUNNER_TEMP/agenttwin-gate-log.txt"
         exit 0

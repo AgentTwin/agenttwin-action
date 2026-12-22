@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
  * Turns `agenttwin gate --json` into the GitHub check summary, PR comment, outputs and optional check run.
- * Only fixed/clean succeeds. still-failing fails. could-not-verify is neutral and blocked is action_required;
- * neither is ever reported as success, and both carry the named cause.
+ * Only fixed/clean succeeds. still-failing fails. could-not-verify and blocked are action_required;
+ * neither is ever reported as success or neutral, and both carry the named cause.
+ * not-set-up is the one neutral state: the base branch has no merged contract, so the pull request was not tested
+ * against agreed outcomes. It never passes and never publishes a receipt or proof link.
  *   node gate-report.mjs <agenttwin-gate-result.json> <gate-exit-code> [evidence.json]
  */
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
@@ -40,11 +42,22 @@ export function gateOutcome(gate) {
   if (verdict === 'could-not-verify') {
     return {
       state: 'could-not-verify',
-      conclusion: 'neutral',
+      conclusion: 'action_required',
       pass: false,
       fail: true,
       verdict,
       headline: String(gate?.headline ?? `Could not verify: ${cause}`),
+      cause,
+    };
+  }
+  if (verdict === 'not-set-up') {
+    return {
+      state: 'not-set-up',
+      conclusion: 'neutral',
+      pass: false,
+      fail: false,
+      verdict,
+      headline: String(gate?.headline ?? `Not set up: this pull request was NOT tested against agreed outcomes — ${cause}`),
       cause,
     };
   }
@@ -93,7 +106,7 @@ export function evidenceMarkdown(evidence) {
     `| Repository | ${cell(evidence.repository ?? 'local')}${evidence.pullRequest?.number ? ` #${evidence.pullRequest.number}` : ''} |`,
     `| Commit tested | ${tested}${merged ? `${commit.containsPullRequestHead ? ', which contains' : ', not'} pull request head ${code(commit.pullRequestHead.slice(0, 12))}` : ''}${commit.base ? ` · base ${code(commit.base.slice(0, 12))}` : ''} |`,
     `| Contract | ${ORIGIN[contract.origin] ?? cell(contract.origin)} |`,
-    `| Checked | ${contract.met === false ? `${workflows}the declared outcome was not met` : `${workflows}${counts.episodes.passed}/${counts.episodes.total} episodes passed · ${counts.checks.passed}/${counts.checks.total} checks passed · ${counts.faults.fired}/${counts.faults.injected} faults fired · ${counts.regressions.passed}/${counts.regressions.total} permanent regressions passed`} |`,
+    `| ${evidence.verdict === 'not-set-up' ? 'Preview checked' : 'Checked'} | ${contract.met === false ? `${workflows}the declared outcome was not met` : `${workflows}${counts.episodes.passed}/${counts.episodes.total} episodes passed · ${counts.checks.passed}/${counts.checks.total} checks passed · ${counts.faults.fired}/${counts.faults.injected} faults fired · ${counts.regressions.passed}/${counts.regressions.total} permanent regressions passed`} |`,
     '',
   ];
   if (contract.expectations.length) {
@@ -121,6 +134,7 @@ export function evidenceMarkdown(evidence) {
  * None when the receipt alone would tell a different story from this check: it lacks the cause, or the tree was modified.
  */
 export function proofLink(evidence) {
+  if (evidence?.verdict === 'not-set-up') return undefined;
   const receipt = evidence?.receipt;
   if (!receipt?.document || receipt.recordsCause === false || evidence.commit.trackedFilesModified !== false) return undefined;
   const pull = evidence.pullRequest?.number;
@@ -134,7 +148,7 @@ export function gateMarkdown(gate, exitCode, evidence, link) {
   const lines = [MARKER, `### ${icon(o.conclusion)} AgentTwin verify gate · ${o.verdict}`, '', o.headline, ''];
   if (!gate) return lines.join('\n');
   if (evidence) lines.push(...evidenceMarkdown(evidence));
-  if (link) lines.push(`[Open this receipt as a page you can send to a customer](${link})`, '');
+  if (link && o.verdict !== 'not-set-up') lines.push(`[Open this receipt as a page you can send to a customer](${link})`, '');
   const episodes = Array.isArray(gate.episodes) ? gate.episodes : [];
   const faults = Array.isArray(gate.faults) ? gate.faults : [];
   const regressions = Array.isArray(gate.regressions) ? gate.regressions : [];
@@ -154,7 +168,25 @@ export function gateMarkdown(gate, exitCode, evidence, link) {
   } else lines.push('- Permanent regression checks: none configured for this pull request');
   lines.push('');
 
-  if (!o.pass) {
+  if (o.verdict === 'not-set-up') {
+    const preview = evidence?.preview;
+    lines.push('**Preview (not a pass — not set up)**', '');
+    if (preview) {
+      const verified = preview.contractVerified === true ? ' · contract verified' : preview.contractVerified === false ? ' · contract not verified' : '';
+      lines.push(`- Preview result: \`${cell(preview.verdict)}\`${verified}`);
+      if (preview.headline && preview.headline !== o.headline) lines.push(`- Preview summary: ${cell(preview.headline)}`);
+      if (preview.cause) lines.push(`${preview.verdict === 'clean' || preview.verdict === 'fixed' ? '-' : '- ❌'} ${cell(preview.cause)}`);
+    } else lines.push('- No automatic setup preview ran.');
+    const failed = checks.filter(c => c.passed === false);
+    for (const check of failed.slice(0, 10)) {
+      const episode = check.episodeId ? ` on \`${cell(check.episodeId)}\`` : '';
+      const values = check.expected !== undefined || check.observed !== undefined ? ` (expected ${cell(check.expected ?? '—')}, observed ${cell(check.observed ?? '—')})` : '';
+      lines.push(`- ❌ ${cell(check.check)}${episode}${values}`);
+    }
+    const incomplete = regressions.filter(r => r.status === 'incomplete');
+    for (const regression of incomplete.slice(0, 5)) lines.push(`- ⚠️ Permanent regression \`${cell(regression.id)}\` could not be verified${regression.cause ? `: ${cell(regression.cause)}` : ''}`);
+    lines.push('');
+  } else if (!o.pass) {
     lines.push('**Not verified / failed and why**', '');
     if (o.cause) lines.push(`- ${cell(o.cause)}`);
     const failed = checks.filter(c => c.passed === false);
@@ -168,7 +200,9 @@ export function gateMarkdown(gate, exitCode, evidence, link) {
     lines.push('');
   }
 
-  if (gate.receipt && typeof gate.receipt === 'object') {
+  if (o.verdict === 'not-set-up') {
+    lines.push('<sub>No proof receipt was issued: this pull request was not tested against agreed outcomes.</sub>');
+  } else if (gate.receipt && typeof gate.receipt === 'object') {
     const signed = gate.receipt.signed ? 'Ed25519 signature present, signer identity not checked' : 'unsigned (hash only)';
     lines.push(`<sub>Proof receipt: \`${cell(gate.receipt.path ?? gate.receipt.id)}\` · ${signed} · hash ${cell(String(gate.receipt.hash ?? '').slice(0, 16))} · re-check with \`npx agenttwin check-receipt ${cell(gate.receipt.path ?? '<receipt.json>')} --replay\`</sub>`);
     if (evidence?.receipt?.recordsCause === false) lines.push('', '<sub>That receipt records only that the gate was blocked. The cause above and the declared outcome are in the agenttwin-evidence artifact.</sub>');

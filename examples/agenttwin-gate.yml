@@ -1,5 +1,6 @@
 # Copy to .github/workflows/agenttwin.yml in your repository.
-# Requires npm agenttwin 0.3.50 or newer, and a verified .agenttwin/contract.json committed in the repository.
+# Requires npm agenttwin 0.3.50 or newer. Reports not-set-up (neutral) until a verified
+# .agenttwin/contract.json is merged on the base branch; then later pull requests are judged against it.
 name: AgentTwin
 on: pull_request
 permissions:
@@ -18,7 +19,8 @@ jobs:
         with:
           version: 0.3.50        # pin the CLI version (npm agenttwin 0.3.50+)
           mode: gate
-          # Optional: what to do with no verified contract: auto (default) or off.
+          # Optional: what to do with no verified contract: auto (runs setup as a
+          # preview while the base has no merged contract) or off.
           # onboard: auto
           # Optional: apply only to agent-authored PRs. Default is all PRs.
           # agent-label: agent-authored
